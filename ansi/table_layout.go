@@ -2,6 +2,7 @@ package ansi
 
 import (
 	"bytes"
+	"image/color"
 	"io"
 	"sort"
 	"strings"
@@ -248,11 +249,11 @@ func (c tableCell) lines(ctx RenderContext, width int, wrap bool) ([]string, err
 
 func (s *tableRenderState) paintRows(ctx RenderContext, widths []int, styles cellStyleFunc, border lipgloss.Border, borderStyle lipgloss.Style, seam int) (string, error) {
 	full := ctx.options.Styles.Table.FullGrid
-	junction := borderStyle.Width(seam)
-	separator := junction.Render(border.Left)
-	var left, right string
+	baseBg := tableBaseStyle(ctx).GetBackground()
+	sepRaw := padJunction(border.Left, seam)
+	var leftRaw, rightRaw string
 	if full {
-		left, right = separator, junction.Render(border.Right)
+		leftRaw, rightRaw = sepRaw, padJunction(border.Right, seam)
 	}
 	header := make([]lipgloss.Style, len(widths))
 	body := make([]lipgloss.Style, len(widths))
@@ -263,19 +264,19 @@ func (s *tableRenderState) paintRows(ctx RenderContext, widths []int, styles cel
 	rule := func(start, cross, end, stroke string) string {
 		var b strings.Builder
 		if full {
-			b.WriteString(junction.Render(start))
+			b.WriteString(padJunction(start, seam))
 		}
 		for j, w := range widths {
 			if j != 0 {
-				b.WriteString(junction.Render(cross))
+				b.WriteString(padJunction(cross, seam))
 			}
 			size := w + header[j].GetHorizontalFrameSize()
-			b.WriteString(borderStyle.Render(ruleFill(stroke, size)))
+			b.WriteString(ruleFill(stroke, size))
 		}
 		if full {
-			b.WriteString(junction.Render(end))
+			b.WriteString(padJunction(end, seam))
 		}
-		return b.String()
+		return borderStyle.Render(b.String())
 	}
 	middle := rule(border.MiddleLeft, border.Middle, border.MiddleRight, border.Top)
 	wrap := ctx.options.TableWrap == nil || *ctx.options.TableWrap
@@ -288,7 +289,7 @@ func (s *tableRenderState) paintRows(ctx RenderContext, widths []int, styles cel
 		if i == 0 {
 			cellStyles = header
 		}
-		lines, err := paintRow(ctx, row, widths, cellStyles, i != 0 && wrap, left, separator, right)
+		lines, err := paintRow(ctx, row, widths, cellStyles, i != 0 && wrap, leftRaw, sepRaw, rightRaw, borderStyle, baseBg)
 		if err != nil {
 			return "", err
 		}
@@ -303,6 +304,13 @@ func (s *tableRenderState) paintRows(ctx RenderContext, widths []int, styles cel
 	return strings.Join(output, "\n"), nil
 }
 
+func padJunction(s string, seam int) string {
+	if pad := seam - lipgloss.Width(s); pad > 0 {
+		return s + strings.Repeat(" ", pad)
+	}
+	return s
+}
+
 func ruleFill(stroke string, size int) string {
 	if unit := lipgloss.Width(stroke); unit > 0 {
 		return strings.Repeat(stroke, size/unit) + strings.Repeat(" ", size%unit)
@@ -314,7 +322,58 @@ func withContentWidth(style lipgloss.Style, width int) lipgloss.Style {
 	return style.Width(width + style.GetHorizontalPadding())
 }
 
-func paintRow(ctx RenderContext, row []tableCell, widths []int, styles []lipgloss.Style, wrap bool, left, separator, right string) ([]string, error) {
+func styleHasVisibleSpaceAttrs(st lipgloss.Style) bool {
+	return st.GetReverse() || st.GetUnderline() || st.GetStrikethrough()
+}
+
+func cellInlineANSIStyle(st lipgloss.Style) xansi.Style {
+	var te xansi.Style
+	if st.GetBold() {
+		te = te.Bold()
+	}
+	if st.GetItalic() {
+		te = te.Italic(true)
+	}
+	if st.GetBlink() {
+		te = te.Blink(true)
+	}
+	if st.GetFaint() {
+		te = te.Faint()
+	}
+	if fg := st.GetForeground(); fg != (lipgloss.NoColor{}) {
+		te = te.ForegroundColor(fg)
+	}
+	if bg := st.GetBackground(); bg != (lipgloss.NoColor{}) {
+		te = te.BackgroundColor(bg)
+	}
+	return te
+}
+
+func horizontalAlignPadding(pos lipgloss.Position, gap int) (left, right int) {
+	if gap <= 0 {
+		return 0, 0
+	}
+	switch pos {
+	case lipgloss.Right:
+		return gap, 0
+	case lipgloss.Center:
+		left = gap / 2
+		return left, gap - left
+	default:
+		return 0, gap
+	}
+}
+
+func paintRow(
+	ctx RenderContext,
+	row []tableCell,
+	widths []int,
+	styles []lipgloss.Style,
+	wrap bool,
+	leftRaw, sepRaw, rightRaw string,
+	borderStyle lipgloss.Style,
+	baseBg color.Color,
+) ([]string, error) {
 	cells := make([][]string, len(widths))
 	height := 1
 	for j, w := range widths {
@@ -327,21 +386,78 @@ func paintRow(ctx RenderContext, row []tableCell, widths []int, styles []lipglos
 			height = max(height, len(lines))
 		}
 	}
+
+	borderBg := borderStyle.GetBackground()
+	borderSpaceSafe := !styleHasVisibleSpaceAttrs(borderStyle)
+	plainBorderSpaces := borderSpaceSafe && borderBg == (lipgloss.NoColor{})
+	marginMatchesBorder := borderSpaceSafe && baseBg == borderBg
+	coalescable := make([]bool, len(widths))
+	inlineStyles := make([]xansi.Style, len(widths))
+	for j, st := range styles {
+		// Cell styles come exclusively from TableElement.cellStyles (horizontal
+		// padding/margin/alignment plus StylePrimitive attributes), so checking
+		// space-visible attributes and background equality suffices.
+		if marginMatchesBorder && !styleHasVisibleSpaceAttrs(st) && st.GetBackground() == borderBg {
+			coalescable[j] = true
+			inlineStyles[j] = cellInlineANSIStyle(st)
+		}
+	}
+
+	var borderRun strings.Builder
+	flushBorder := func(dst *strings.Builder) {
+		if borderRun.Len() == 0 {
+			return
+		}
+		run := borderRun.String()
+		borderRun.Reset()
+		if plainBorderSpaces && isASCIISpaces(run) {
+			dst.WriteString(run)
+			return
+		}
+		dst.WriteString(borderStyle.Render(run))
+	}
+
 	lines := make([]string, height)
 	for y := range height {
 		var line strings.Builder
-		line.WriteString(left)
+		borderRun.Reset()
+		borderRun.WriteString(leftRaw)
 		for j, cell := range cells {
 			if j != 0 {
-				line.WriteString(separator)
+				borderRun.WriteString(sepRaw)
 			}
 			var value string
 			if y < len(cell) {
 				value = cell[y]
 			}
-			line.WriteString(styles[j].Render(value))
+			st := styles[j]
+			if !coalescable[j] || strings.ContainsAny(value, "\r\n\t") {
+				flushBorder(&line)
+				line.WriteString(st.Render(value))
+				continue
+			}
+			if value == "" {
+				borderRun.WriteString(strings.Repeat(" ", st.GetHorizontalFrameSize()+widths[j]))
+				continue
+			}
+			valueWidth := xansi.StringWidth(value)
+			if valueWidth > widths[j] {
+				flushBorder(&line)
+				line.WriteString(st.Render(value))
+				continue
+			}
+			alignLeft, alignRight := horizontalAlignPadding(st.GetAlignHorizontal(), widths[j]-valueWidth)
+			borderRun.WriteString(strings.Repeat(" ", st.GetMarginLeft()+st.GetPaddingLeft()+alignLeft))
+			flushBorder(&line)
+			if len(inlineStyles[j]) > 0 {
+				line.WriteString(inlineStyles[j].Styled(value))
+			} else {
+				line.WriteString(value)
+			}
+			borderRun.WriteString(strings.Repeat(" ", st.GetMarginRight()+st.GetPaddingRight()+alignRight))
 		}
-		line.WriteString(right)
+		borderRun.WriteString(rightRaw)
+		flushBorder(&line)
 		lines[y] = line.String()
 	}
 	return lines, nil
@@ -369,6 +485,7 @@ func (s *tableRenderState) paintRecords(ctx RenderContext, record [2]columnMeasu
 		}
 		return strings.Join(labels, "\n"), nil
 	}
+	baseBg := tableBaseStyle(ctx).GetBackground()
 	sep := border.Left
 	if s.width >= lipgloss.Width(sep)+2+record[0].minimum+record[1].minimum {
 		sep = " " + sep + " "
@@ -388,7 +505,6 @@ func (s *tableRenderState) paintRecords(ctx RenderContext, record [2]columnMeasu
 		rule := ruleFill(border.Top, widths[0]+lipgloss.Width(sep)+widths[1])
 		recordSep = "\n" + borderStyle.Render(rule) + "\n"
 	}
-	sep = borderStyle.Render(sep)
 	var records []string
 	for _, row := range s.rows[1:] {
 		var fields []string
@@ -408,7 +524,7 @@ func (s *tableRenderState) paintRecords(ctx RenderContext, record [2]columnMeasu
 				}
 				continue
 			}
-			lines, err := paintRow(ctx, pair, widths, pairStyles[j][:], true, "", sep, "")
+			lines, err := paintRow(ctx, pair, widths, pairStyles[j][:], true, "", sep, "", borderStyle, baseBg)
 			if err != nil {
 				return "", err
 			}

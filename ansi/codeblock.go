@@ -109,7 +109,7 @@ func (e *CodeBlockElement) Render(w io.Writer, ctx RenderContext) error {
 		target = &blockBuffer
 	} else {
 		iw = NewIndentWriter(w, layout.indent, func(_ io.Writer) {
-			_, _ = renderText(w, bs.Current().Style.StylePrimitive, " ")
+			_, _ = renderSpaceText(w, bs.Current().Style.StylePrimitive, " ")
 		})
 		target = iw
 	}

@@ -65,7 +65,7 @@ func (e *TableElement) Render(w io.Writer, ctx RenderContext) error {
 	} else {
 		prefixIndent := int(indentation + margin)
 		iw := NewIndentWriter(w, prefixIndent, func(_ io.Writer) {
-			_, _ = renderText(w, bs.Current().Style.StylePrimitive, " ")
+			_, _ = renderSpaceText(w, bs.Current().Style.StylePrimitive, " ")
 		})
 		defer iw.Close() //nolint:errcheck
 		prefixTarget = iw
@@ -161,7 +161,7 @@ func (e *TableElement) Finish(_ io.Writer, ctx RenderContext) error {
 		tw = &ctx.table.buffer
 	} else if ctx.table.indent > 0 {
 		iw = NewIndentWriter(ow, ctx.table.indent, func(_ io.Writer) {
-			_, _ = renderText(ow, ctx.blockStack.Current().Style.StylePrimitive, " ")
+			_, _ = renderSpaceText(ow, ctx.blockStack.Current().Style.StylePrimitive, " ")
 		})
 		tw = iw
 	}

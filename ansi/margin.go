@@ -42,12 +42,13 @@ func NewMarginWriterWithIndentOffsetAndWidth(ctx RenderContext, w io.Writer, rul
 		margin = *rules.Margin
 	}
 
-	var padding bytes.Buffer
-	_, _ = renderText(&padding, rules.StylePrimitive, " ")
-	paddingText := padding.String()
-	pw := NewPaddingWriterWithBatchPadding(w, max(width, 0), nil, func(_ io.Writer, count int) {
-		_, _ = io.WriteString(w, strings.Repeat(paddingText, count))
-	})
+	var batchPad BatchPaddingFunc
+	if hasVisibleSpaceStyle(rules.StylePrimitive) {
+		batchPad = func(dst io.Writer, count int) {
+			_, _ = renderText(dst, rules.StylePrimitive, strings.Repeat(" ", count))
+		}
+	}
+	pw := NewPaddingWriterWithBatchPadding(w, max(width, 0), nil, batchPad)
 
 	ic := " "
 	if rules.IndentToken != nil {
@@ -66,7 +67,11 @@ func NewMarginWriterWithIndentOffsetAndWidth(ctx RenderContext, w io.Writer, rul
 		if rules.IndentTokenStyle != nil {
 			style = cascadeStylePrimitives(style, *rules.IndentTokenStyle)
 		}
-		_, _ = renderText(w, style, token)
+		if isASCIISpaces(token) {
+			_, _ = renderSpaceText(w, style, token)
+		} else {
+			_, _ = renderText(w, style, token)
+		}
 		indentUnit++
 		if indentUnit >= totalIndent {
 			indentUnit = 0
@@ -76,6 +81,32 @@ func NewMarginWriterWithIndentOffsetAndWidth(ctx RenderContext, w io.Writer, rul
 	return &MarginWriter{
 		iw: iw,
 	}
+}
+
+func hasVisibleSpaceStyle(rules StylePrimitive) bool {
+	return (rules.BackgroundColor != nil && *rules.BackgroundColor != "") ||
+		(rules.Inverse != nil && *rules.Inverse) ||
+		(rules.Underline != nil && *rules.Underline) ||
+		(rules.CrossedOut != nil && *rules.CrossedOut)
+}
+
+func isASCIISpaces(s string) bool {
+	for i := range len(s) {
+		if s[i] != ' ' {
+			return false
+		}
+	}
+	return true
+}
+
+func renderSpaceText(w io.Writer, rules StylePrimitive, s string) (int, error) {
+	if len(s) == 0 {
+		return 0, nil
+	}
+	if !hasVisibleSpaceStyle(rules) {
+		return io.WriteString(w, s)
+	}
+	return renderText(w, rules, s)
 }
 
 func marginIndentWidth(rules StyleBlock, indentOffset int) int {
@@ -112,11 +143,14 @@ func (w *MarginWriter) Close() error {
 	return w.iw.Close()
 }
 
-// PaddingFunc is a function that applies padding around whatever you write to it.
+// PaddingFunc is a function that applies padding around whatever you write to
+// it. Callbacks that emit ANSI SGR sequences should leave terminal state
+// balanced (reset before returning).
 type PaddingFunc = func(w io.Writer)
 
 // BatchPaddingFunc is a function that applies count columns of padding around
-// whatever you write to it.
+// whatever you write to it. Callbacks that emit ANSI SGR sequences should leave
+// terminal state balanced (reset before returning).
 type BatchPaddingFunc = func(w io.Writer, count int)
 
 // PaddingWriter is a writer that applies padding around whatever you write to
@@ -167,11 +201,8 @@ func (w *PaddingWriter) Write(p []byte) (int, error) {
 				return 0, fmt.Errorf("glamour: error writing bytes: %w", err)
 			}
 		}
-		if err := w.padLine(); err != nil {
+		if err := w.w.writeNewlineAfter(p[nl], w.padLine); err != nil {
 			return 0, err
-		}
-		if _, err := w.w.Write(p[nl : nl+1]); err != nil {
-			return 0, fmt.Errorf("glamour: error writing bytes: %w", err)
 		}
 		w.lineWidth = 0
 		w.widthPending = w.widthPending[:0]
@@ -181,22 +212,22 @@ func (w *PaddingWriter) Write(p []byte) (int, error) {
 	return total, nil
 }
 
-func (w *PaddingWriter) padLine() error {
+func (w *PaddingWriter) padLine(dst io.Writer) error {
 	padding := w.Padding - w.lineWidth
 	if padding <= 0 {
 		return nil
 	}
 	if w.BatchPadFunc != nil {
-		w.BatchPadFunc(w.w, padding)
+		w.BatchPadFunc(dst, padding)
 		return nil
 	}
 	if w.PadFunc != nil {
 		for range padding {
-			w.PadFunc(w.w)
+			w.PadFunc(dst)
 		}
 		return nil
 	}
-	if _, err := io.WriteString(w.w, strings.Repeat(" ", padding)); err != nil {
+	if _, err := io.WriteString(dst, strings.Repeat(" ", padding)); err != nil {
 		return fmt.Errorf("glamour: error writing padding: %w", err)
 	}
 	return nil
@@ -393,6 +424,26 @@ func (w *ansiStateWriter) Write(p []byte) (int, error) {
 		p = p[nl+1:]
 	}
 	return total, nil
+}
+
+func (w *ansiStateWriter) writeNewlineAfter(nl byte, before func(io.Writer) error) error {
+	if w.closed {
+		return nil
+	}
+	if err := w.resetPen(); err != nil {
+		return err
+	}
+	if before != nil {
+		if err := before(w.w); err != nil {
+			return err
+		}
+	}
+	buf := [1]byte{nl}
+	w.advance(buf[:])
+	if _, err := w.w.Write(buf[:]); err != nil {
+		return fmt.Errorf("glamour: error writing newline: %w", err)
+	}
+	return w.restorePen()
 }
 
 func (w *ansiStateWriter) writeChunk(p []byte) error {
