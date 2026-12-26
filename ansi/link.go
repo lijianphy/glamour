@@ -6,6 +6,7 @@ import (
 	"hash/fnv"
 	"io"
 	"net/url"
+	"strings"
 
 	"github.com/charmbracelet/x/ansi"
 )
@@ -19,21 +20,24 @@ type LinkElement struct {
 	SkipHref bool
 
 	hyperlink, resetHyperlink string
-	validURL                  bool
 }
 
 // Render renders a LinkElement.
 func (e *LinkElement) Render(w io.Writer, ctx RenderContext) error {
+	resolvedURL := ""
+	if !strings.HasPrefix(e.URL, "#") {
+		resolvedURL = safeSourceText(resolveRelativeURL(e.BaseURL, e.URL))
+	}
 	// Make OSC 8 hyperlink token.
-	e.hyperlink, e.resetHyperlink, e.validURL = makeHyperlink(e.URL)
+	e.hyperlink, e.resetHyperlink = makeHyperlink(resolvedURL)
 
 	if !e.SkipText {
 		if err := e.renderTextPart(w, ctx); err != nil {
 			return err
 		}
 	}
-	if !e.SkipHref {
-		if err := e.renderHrefPart(w, ctx); err != nil {
+	if !e.SkipHref && resolvedURL != "" {
+		if err := e.renderHrefPart(w, ctx, resolvedURL); err != nil {
 			return err
 		}
 	}
@@ -71,42 +75,31 @@ func (e *LinkElement) renderTextPart(w io.Writer, ctx RenderContext) error {
 	return nil
 }
 
-func (e *LinkElement) renderHrefPart(w io.Writer, ctx RenderContext) error {
+func (e *LinkElement) renderHrefPart(w io.Writer, ctx RenderContext, resolvedURL string) error {
 	prefix := ""
 	if !e.SkipText {
 		prefix = " "
 	}
 
-	if e.validURL {
-		token := e.hyperlink + resolveRelativeURL(e.BaseURL, e.URL) + e.resetHyperlink
-		el := &BaseElement{
-			Token:  token,
-			Prefix: prefix,
-			Style:  ctx.options.Styles.Link,
-		}
-		if err := el.Render(w, ctx); err != nil {
-			return err
-		}
+	token := e.hyperlink + resolvedURL + e.resetHyperlink
+	el := &BaseElement{
+		Token:  token,
+		Prefix: prefix,
+		Style:  ctx.options.Styles.Link,
 	}
-	return nil
+	return el.Render(w, ctx)
 }
 
 // makeHyperlink takes a URL and returns an OSC 8 hyperlink token.
-func makeHyperlink(link string) (string, string, bool) {
-	// Make OSC 8 hyperlink token.
-	var hyperlink, resetHyperlink string
-
-	u, err := url.Parse(link)
-	validURL := err == nil && "#"+u.Fragment != link // if the URL only consists of an anchor, ignore it
-	if validURL {
-		h := fnv.New32a()
-		if _, err := io.WriteString(h, link); err != nil {
-			return "", "", false
-		}
-		urlID := fmt.Sprintf("id=%d", h.Sum32())
-		hyperlink = ansi.SetHyperlink(link, urlID)
-		resetHyperlink = ansi.ResetHyperlink()
+func makeHyperlink(link string) (string, string) {
+	if link == "" || strings.HasPrefix(link, "#") {
+		return "", ""
 	}
-
-	return hyperlink, resetHyperlink, validURL
+	if _, err := url.Parse(link); err != nil {
+		return "", ""
+	}
+	h := fnv.New32a()
+	_, _ = io.WriteString(h, link)
+	urlID := fmt.Sprintf("id=%d", h.Sum32())
+	return ansi.SetHyperlink(link, urlID), ansi.ResetHyperlink()
 }

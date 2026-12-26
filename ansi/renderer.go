@@ -5,6 +5,8 @@ import (
 	"io"
 	"net/url"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"charm.land/glamour/v2/internal/latex"
 	"github.com/alecthomas/chroma/v2"
@@ -155,11 +157,11 @@ func isChild(node ast.Node) bool {
 }
 
 func resolveRelativeURL(baseURL string, rel string) string {
-	u, err := url.Parse(rel)
-	if err != nil {
+	if baseURL == "" {
 		return rel
 	}
-	if u.IsAbs() {
+	u, err := url.Parse(rel)
+	if err != nil || u.IsAbs() {
 		return rel
 	}
 	u.Path = strings.TrimPrefix(u.Path, "/")
@@ -168,5 +170,90 @@ func resolveRelativeURL(baseURL string, rel string) string {
 	if err != nil {
 		return rel
 	}
-	return base.ResolveReference(u).String()
+	return formatResolvedURL(base.ResolveReference(u))
+}
+
+// formatResolvedURL formats a resolved URL while keeping valid printable
+// non-ASCII UTF-8 characters in path and fragment unescaped for terminal
+// readability. ASCII percent-escapes, query parameters, invalid UTF-8, and
+// control characters remain escaped.
+func formatResolvedURL(u *url.URL) string {
+	raw := u.String()
+	if strings.IndexByte(raw, '%') < 0 {
+		return raw
+	}
+	beforeFrag, frag, hasFrag := strings.Cut(raw, "#")
+	beforeQuery, query, hasQuery := strings.Cut(beforeFrag, "?")
+	out := unescapeNonASCIIUTF8(beforeQuery)
+	if hasQuery {
+		out += "?" + query
+	}
+	if hasFrag {
+		out += "#" + unescapeNonASCIIUTF8(frag)
+	}
+	return out
+}
+
+// unescapeNonASCIIUTF8 decodes contiguous %XX sequences that represent valid
+// non-ASCII, non-control UTF-8 runes, leaving all ASCII escapes and invalid or
+// control bytes untouched.
+func unescapeNonASCIIUTF8(s string) string {
+	if strings.IndexByte(s, '%') < 0 {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	var raw [utf8.UTFMax]byte
+	for i := 0; i < len(s); {
+		b0, ok := parsePercentNonASCII(s, i)
+		if !ok {
+			b.WriteByte(s[i])
+			i++
+			continue
+		}
+		raw[0] = b0
+		n := 1
+		for n < len(raw) {
+			next, ok := parsePercentNonASCII(s, i+n*3)
+			if !ok {
+				break
+			}
+			raw[n] = next
+			n++
+		}
+		r, size := utf8.DecodeRune(raw[:n])
+		if r != utf8.RuneError && !unicode.IsControl(r) {
+			b.WriteRune(r)
+		} else {
+			b.WriteString(s[i : i+size*3])
+		}
+		i += size * 3
+	}
+	return b.String()
+}
+
+func parsePercentNonASCII(s string, i int) (byte, bool) {
+	if i+2 >= len(s) || s[i] != '%' {
+		return 0, false
+	}
+	hi, ok1 := fromHex(s[i+1])
+	lo, ok2 := fromHex(s[i+2])
+	if !ok1 || !ok2 {
+		return 0, false
+	}
+	v := hi<<4 | lo
+	return v, v >= utf8.RuneSelf
+}
+
+func fromHex(c byte) (byte, bool) {
+	switch {
+	case '0' <= c && c <= '9':
+		return c - '0', true
+	case 'a' <= c && c <= 'f':
+		return c - 'a' + 10, true
+	case 'A' <= c && c <= 'F':
+		return c - 'A' + 10, true
+	default:
+		return 0, false
+	}
 }

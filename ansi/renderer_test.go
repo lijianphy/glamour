@@ -962,6 +962,263 @@ func TestRendererWideListTablesDoNotInsertBlankRows(t *testing.T) {
 	}
 }
 
+func TestResolveRelativeURLPreservesReadableUnicode(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		baseURL string
+		rel     string
+		want    string
+	}{
+		{
+			name: "relative dot path without base URL",
+			rel:  "./md-img-cn/测试资源/中文图片/渲染测试图.png",
+			want: "./md-img-cn/测试资源/中文图片/渲染测试图.png",
+		},
+		{
+			name: "parent relative path without base URL",
+			rel:  "../测试/说明.md",
+			want: "../测试/说明.md",
+		},
+		{
+			name: "bare relative path without base URL",
+			rel:  "测试/说明.md",
+			want: "测试/说明.md",
+		},
+		{
+			name: "root absolute path without base URL",
+			rel:  "/tmp/测试/说明.md",
+			want: "/tmp/测试/说明.md",
+		},
+		{
+			name: "relative path with spaces without base URL",
+			rel:  "./测试 目录/图 1.png",
+			want: "./测试 目录/图 1.png",
+		},
+		{
+			name: "protocol relative URL without base URL",
+			rel:  "//example.com/测试/图.png",
+			want: "//example.com/测试/图.png",
+		},
+		{
+			name: "query and fragment without base URL",
+			rel:  "./docs/测试.md?k=值#中文章节",
+			want: "./docs/测试.md?k=值#中文章节",
+		},
+		{
+			name: "literal percent without base URL",
+			rel:  "./报告100%.md",
+			want: "./报告100%.md",
+		},
+		{
+			name: "absolute URL with percent encoding preserved",
+			rel:  "https://zh.wikipedia.org/wiki/%E6%B5%8B%E8%AF%95",
+			want: "https://zh.wikipedia.org/wiki/%E6%B5%8B%E8%AF%95",
+		},
+		{
+			name:    "relative Chinese path with base URL",
+			baseURL: "https://example.com/文档/",
+			rel:     "./测试资源/图.png",
+			want:    "https://example.com/文档/测试资源/图.png",
+		},
+		{
+			name:    "parent path query and fragment with base URL",
+			baseURL: "https://example.com/文档/子目录/",
+			rel:     "../测试/说明.md?k=a%2Bb#中文章节",
+			want:    "https://example.com/文档/测试/说明.md?k=a%2Bb#中文章节",
+		},
+		{
+			name:    "ASCII percent escapes kept with base URL",
+			baseURL: "https://example.com/docs/",
+			rel:     "a%20b/测试%25.png",
+			want:    "https://example.com/docs/a%20b/测试%25.png",
+		},
+		{
+			name:    "C1 control escape not unescaped with base URL",
+			baseURL: "https://example.com/docs/",
+			rel:     "bad/%C2%9B31m/测试.png",
+			want:    "https://example.com/docs/bad/%C2%9B31m/测试.png",
+		},
+		{
+			name:    "invalid UTF-8 escape not corrupted with base URL",
+			baseURL: "https://example.com/docs/",
+			rel:     "bad/%FF/测试.png",
+			want:    "https://example.com/docs/bad/%FF/测试.png",
+		},
+		{
+			name:    "absolute URL ignores base URL",
+			baseURL: "https://example.com/docs/",
+			rel:     "https://other.test/绝对/图.png",
+			want:    "https://other.test/绝对/图.png",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := resolveRelativeURL(tc.baseURL, tc.rel); got != tc.want {
+				t.Fatalf("resolveRelativeURL(%q, %q) = %q, want %q", tc.baseURL, tc.rel, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRendererRelativeUnicodeLinksAndImagesDoNotPercentEncode(t *testing.T) {
+	options := Options{
+		WordWrap: 120,
+		Styles: StyleConfig{
+			ImageText: StylePrimitive{Format: "Image: {{.text}} →"},
+		},
+	}
+	source := strings.Join([]string{
+		"![中文路径本地图片](./md-img-cn/测试资源/中文图片/渲染测试图.png)",
+		"",
+		"[中文文档](./docs/测试说明.md)",
+		"",
+		"[上级文档](../测试/README.md)",
+		"",
+		"[绝对路径](/tmp/测试.txt)",
+		"",
+		"[带空格](<./测试 目录/说明.md>)",
+		"",
+		"[带锚点](./docs/测试.md#中文章节)",
+		"",
+		"[百分号](./报告100%.md)",
+		"",
+		"[纯锚点](#中文章节)",
+		"",
+		"[参考链接][ref]",
+		"",
+		"[ref]: ./参考/中文文档.md",
+	}, "\n")
+
+	stripped := xansi.Strip(renderMarkdownForTest(t, source, options))
+	for _, want := range []string{
+		"Image: 中文路径本地图片 → ./md-img-cn/测试资源/中文图片/渲染测试图.png",
+		"中文文档 ./docs/测试说明.md",
+		"上级文档 ../测试/README.md",
+		"绝对路径 /tmp/测试.txt",
+		"带空格 ./测试 目录/说明.md",
+		"带锚点 ./docs/测试.md#中文章节",
+		"百分号 ./报告100%.md",
+		"参考链接 ./参考/中文文档.md",
+	} {
+		if !strings.Contains(stripped, want) {
+			t.Fatalf("rendered output missing %q:\n%s", want, stripped)
+		}
+	}
+	if strings.Contains(stripped, "#中文章节\n") || strings.Contains(stripped, "纯锚点 #中文章节") {
+		t.Fatalf("anchor-only link unexpectedly rendered fragment:\n%s", stripped)
+	}
+	for _, unwanted := range []string{"%E6", "%E4", "%20"} {
+		if strings.Contains(stripped, unwanted) {
+			t.Fatalf("rendered output contains unexpected URL escape %q:\n%s", unwanted, stripped)
+		}
+	}
+}
+
+func TestRendererMarkdownImages(t *testing.T) {
+	muted := "243"
+	link := "39"
+	underline := true
+	options := Options{
+		WordWrap: 120,
+		Styles: StyleConfig{
+			MarkdownImages: true,
+			ImageText:      StylePrimitive{Color: &muted},
+			Image:          StylePrimitive{Color: &link, Underline: &underline},
+		},
+	}
+
+	source := strings.Join([]string{
+		"![中文路径本地图片](./md-img-cn/测试资源/中文图片/渲染测试图.png)",
+		"",
+		"![](./md-img-cn/测试.png)",
+		"",
+		"![仅说明]()",
+		"",
+		"![]()",
+		"",
+		"见 ![参考图][img] 说明。",
+		"",
+		"[![徽章](./badges/测试.svg)](./docs/测试.md)",
+		"",
+		"[img]: ./md-img-cn/参考图.png",
+	}, "\n")
+
+	got := renderMarkdownForTest(t, source, options)
+	stripped := xansi.Strip(got)
+	for _, want := range []string{
+		"![中文路径本地图片](./md-img-cn/测试资源/中文图片/渲染测试图.png)",
+		"![](./md-img-cn/测试.png)",
+		"![仅说明]()",
+		"![]()",
+		"见 ![参考图](./md-img-cn/参考图.png) 说明。",
+		"![徽章](./badges/测试.svg) ./docs/测试.md",
+	} {
+		if !strings.Contains(stripped, want) {
+			t.Fatalf("markdown image render missing %q:\n%s", want, stripped)
+		}
+	}
+	if !strings.Contains(got, "\x1b[38;5;243m![") {
+		t.Fatalf("markdown image alt delimiter missing muted style:\n%q", got)
+	}
+	if !strings.Contains(got, "\x1b[38;5;39;4m") {
+		t.Fatalf("markdown image path missing link underline style:\n%q", got)
+	}
+	if !strings.Contains(got, "\x1b]8;") {
+		t.Fatalf("markdown image missing OSC 8 hyperlink:\n%q", got)
+	}
+	if strings.Contains(stripped, "%E6") {
+		t.Fatalf("markdown image path was percent-encoded:\n%s", stripped)
+	}
+}
+
+func TestRendererMarkdownImagesInTable(t *testing.T) {
+	muted := "243"
+	link := "39"
+	underline := true
+	source := strings.Join([]string{
+		"| 名称 | 图片 |",
+		"| --- | --- |",
+		"| 完整 | ![中文路径本地图片](./md-img-cn/测试资源/中文图片/渲染测试图.png) |",
+		"| 空文本 | ![](./md-img-cn/测试.png) |",
+	}, "\n")
+
+	wide := xansi.Strip(renderMarkdownForTest(t, source, Options{
+		WordWrap: 120,
+		Styles: StyleConfig{
+			MarkdownImages: true,
+			ImageText:      StylePrimitive{Color: &muted},
+			Image:          StylePrimitive{Color: &link, Underline: &underline},
+		},
+	}))
+	for _, want := range []string{
+		"![中文路径本地图片][1]",
+		"![][2]",
+		"[1]: ![中文路径本地图片](./md-img-cn/测试资源/中文图片/渲染测试图.png)",
+		"[2]: ![](./md-img-cn/测试.png)",
+	} {
+		if !strings.Contains(wide, want) {
+			t.Fatalf("table markdown image render missing %q:\n%s", want, wide)
+		}
+	}
+
+	const narrowWidth = 44
+	narrow := xansi.Strip(renderMarkdownForTest(t, source, Options{
+		WordWrap: narrowWidth,
+		Styles: StyleConfig{
+			MarkdownImages: true,
+			ImageText:      StylePrimitive{Color: &muted},
+			Image:          StylePrimitive{Color: &link, Underline: &underline},
+		},
+	}))
+	for line := range strings.SplitSeq(narrow, "\n") {
+		if width := xansi.StringWidth(line); width > narrowWidth {
+			t.Fatalf("narrow table markdown image line exceeds %d: %q\n%s", narrowWidth, line, narrow)
+		}
+	}
+	if !strings.Contains(narrow, "…)") {
+		t.Fatalf("narrow table footer image did not truncate cleanly:\n%s", narrow)
+	}
+}
+
 func listTableOptions(width int) Options {
 	return Options{
 		WordWrap: width,

@@ -256,7 +256,7 @@ func (tr *ANSIRenderer) NewElement(node ast.Node, source []byte) Element {
 		content, err := nodeContent(node, source)
 
 		if isFooterLinks && err == nil {
-			text := string(content)
+			text := decodeSourceText(string(content))
 			tl := tableLink{
 				content:  text,
 				href:     string(n.Destination),
@@ -333,28 +333,20 @@ func (tr *ANSIRenderer) NewElement(node ast.Node, source []byte) Element {
 	// Images
 	case ast.KindImage:
 		n := node.(*ast.Image)
-		text := string(n.Text(source)) //nolint: staticcheck
+		text := decodeSourceText(string(n.Text(source))) //nolint: staticcheck
 		isFooterLinks := !ctx.options.InlineTableLinks && isInsideTable(node)
-
+		footerRef := 0
 		if isFooterLinks {
-			if text == "" {
-				text = linkDomain(string(n.Destination))
-			}
-			tl := tableLink{
-				title:    string(n.Title),
-				content:  text,
-				href:     string(n.Destination),
-				linkType: linkTypeImage,
-			}
-			text = linkWithSuffix(tl, ctx.table.tableImages)
+			text, footerRef = tableImageLabel(ctx, text, string(n.Title), string(n.Destination))
 		}
 
 		return Element{
 			Renderer: &ImageElement{
-				Text:     text,
-				BaseURL:  ctx.options.BaseURL,
-				URL:      string(n.Destination),
-				TextOnly: isFooterLinks,
+				Text:      text,
+				BaseURL:   ctx.options.BaseURL,
+				URL:       string(n.Destination),
+				TextOnly:  isFooterLinks,
+				FooterRef: footerRef,
 			},
 		}
 

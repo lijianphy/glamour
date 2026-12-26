@@ -18,6 +18,10 @@ func TestEntityDecodingCannotInjectTerminalCommands(t *testing.T) {
 		"before &#27;[38;2;1;2;3mafter",
 		"<p>before &#27;[2Jafter</p>",
 		"~~before &#27;[2Jafter~~",
+		"![before &#27;[2Jafter](./img.png)",
+		"![alt](./before\x1b[2Jafter.png)",
+		"| Col |\n| --- |\n| [before &#27;[2Jafter](./测试.md) |",
+		"| Col |\n| --- |\n| ![before &#27;[2Jafter](./测试.png) |",
 	} {
 		output, err := renderer.Render(source)
 		if err != nil {

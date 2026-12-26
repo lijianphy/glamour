@@ -64,7 +64,8 @@ func (e *TableElement) printTableLinks(ctx RenderContext) {
 	}
 
 	renderLinkHref := func(link tableLink, linkText string) {
-		hyperlink, resetHyperlink, _ := makeHyperlink(link.href)
+		href := safeSourceText(resolveRelativeURL(ctx.options.BaseURL, link.href))
+		hyperlink, resetHyperlink := makeHyperlink(href)
 
 		style := ctx.options.Styles.Link
 		if link.linkType == linkTypeImage {
@@ -72,10 +73,25 @@ func (e *TableElement) printTableLinks(ctx RenderContext) {
 		}
 
 		linkMaxWidth := max(termWidth-xansi.StringWidth(linkText)-1, 0)
-		token := hyperlink + xansi.Truncate(link.href, linkMaxWidth, "…") + resetHyperlink
+		token := hyperlink + xansi.Truncate(href, linkMaxWidth, "…") + resetHyperlink
 
 		el := &BaseElement{Token: token, Style: style}
 		_ = el.Render(w, ctx)
+	}
+
+	renderMarkdownImageFooter := func(link tableLink, position, padding int) {
+		altStyle := markdownImageTextStyle(ctx.options.Styles.ImageText)
+		prefix := fmt.Sprintf("%s[%d]: ![%s](", strings.Repeat(" ", padding), position, escapeReplacer.Replace(link.content))
+		var b bytes.Buffer
+		_ = (&BaseElement{Token: prefix, Style: altStyle, Raw: true}).Render(io.MultiWriter(w, &b), ctx)
+
+		if href := escapeReplacer.Replace(safeSourceText(resolveRelativeURL(ctx.options.BaseURL, link.href))); href != "" {
+			hyperlink, resetHyperlink := makeHyperlink(href)
+			linkMaxWidth := max(termWidth-xansi.StringWidth(b.String())-1, 0)
+			token := hyperlink + xansi.Truncate(href, linkMaxWidth, "…") + resetHyperlink
+			_ = (&BaseElement{Token: token, Style: ctx.options.Styles.Image, Raw: true}).Render(w, ctx)
+		}
+		_ = (&BaseElement{Token: ")", Style: altStyle, Raw: true}).Render(w, ctx)
 	}
 
 	renderString := func(str string) {
@@ -95,6 +111,10 @@ func (e *TableElement) printTableLinks(ctx RenderContext) {
 			padding := paddingFor(len(list), position)
 
 			renderString("\n")
+			if ctx.options.Styles.MarkdownImages && item.linkType == linkTypeImage {
+				renderMarkdownImageFooter(item, position, padding)
+				continue
+			}
 			linkText := renderLinkText(item, position, padding)
 			renderString(" ")
 			renderLinkHref(item, linkText)
@@ -148,16 +168,7 @@ func (e *TableElement) collectLinksAndImages(ctx RenderContext) error {
 			if err != nil {
 				return ast.WalkStop, err
 			}
-			image := tableLink{
-				href:     string(n.Destination),
-				title:    string(n.Title),
-				content:  string(content),
-				linkType: linkTypeImage,
-			}
-			if image.content == "" {
-				image.content = linkDomain(image.href)
-			}
-			images = append(images, image)
+			images = append(images, newTableImage(ctx, decodeSourceText(string(content)), string(n.Title), string(n.Destination)))
 		case *ast.Link:
 			content, err := nodeContent(node, e.source)
 			if err != nil {
@@ -166,7 +177,7 @@ func (e *TableElement) collectLinksAndImages(ctx RenderContext) error {
 			link := tableLink{
 				href:     string(n.Destination),
 				title:    string(n.Title),
-				content:  string(content),
+				content:  decodeSourceText(string(content)),
 				linkType: linkTypeRegular,
 			}
 			links = append(links, link)
@@ -227,6 +238,29 @@ func linkDomain(href string) string {
 		return uri.Hostname()
 	}
 	return "link"
+}
+
+func newTableImage(ctx RenderContext, text, title, href string) tableLink {
+	if text == "" && !ctx.options.Styles.MarkdownImages {
+		text = linkDomain(href)
+	}
+	return tableLink{
+		href:     href,
+		title:    title,
+		content:  text,
+		linkType: linkTypeImage,
+	}
+}
+
+func tableImageLabel(ctx RenderContext, text, title, href string) (string, int) {
+	tl := newTableImage(ctx, text, title, href)
+	if ctx.options.Styles.MarkdownImages {
+		if index := slices.Index(ctx.table.tableImages, tl); index >= 0 {
+			return text, index + 1
+		}
+		return text, 0
+	}
+	return linkWithSuffix(tl, ctx.table.tableImages), 0
 }
 
 func linkWithSuffix(tl tableLink, list []tableLink) string {
